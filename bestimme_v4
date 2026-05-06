@@ -1,0 +1,263 @@
+import numpy as np
+
+
+def bestimme_greifpunkte(pred: dict,
+                         img_np: np.ndarray,
+                         depth,
+                         xyz):
+    """
+    Bestimmt Greifpunkte auf Basis der segmentierten Szene + 3D-Daten.
+
+    ── Verfügbare Eingaben ──────────────────────────────────────────────────
+
+    pred["boxes"]   (N,4)    Bounding Boxes [x1,y1,x2,y2] in Pixeln
+    pred["labels"]  (N,)     Klassen-ID 1..7
+    pred["scores"]  (N,)     Netz-Konfidenz 0..1
+    pred["masks"]   (N,H,W)  Binärmasken (True = Objekt-Pixel)
+
+    depth           (720,1280) float32  Tiefe in Metern, NaN = ungültig
+    xyz             (720,1280,3) float32  3D-Position in Metern
+
+    ── Rückgabe ─────────────────────────────────────────────────────────────
+
+    Liste von Dicts, sortiert nach Priorität:
+    {
+        "x", "y"      : Pixel-Position des Greifpunkts
+        "z_m"         : Tiefe in Metern
+        "xyz_m"       : [X, Y, Z] 3D-Position
+        "label"       : Klassen-ID
+        "name"        : Klassen-Name
+        "score"       : Netz-Konfidenz
+        "valid"       : Tiefenmessung gültig?
+        "prio"        : Priorität (1 = zuerst greifen)
+        "grund"       : Beschreibung des Greifpunkts
+    }
+    """
+
+    # ── Konstanten ────────────────────────────────────────────────────────
+    VERBOTEN = {3, 4, 5, 7}          # Label-IDs die nicht gegriffen werden dürfen
+
+    LABEL_ID_TO_NAME = {
+        1: "hose_1_inch",
+        2: "hose_end",
+        3: "weld_seam",
+        4: "gripper_bake",
+        5: "hose_holder",
+        6: "tube_holder_biowelder",
+        7: "blade",
+    }
+
+    PRIORITAET = {
+        1: 2,
+        5: 3,
+        6: 4,
+        3: 5,
+        2: 1,
+    }
+
+    VERBOTEN_RADIUS = 0.03   # 3 cm Sperrzone um verbotene Regionen
+    OFFSET_M        = 0.07   # 7 cm Abstand vom Halter-Anker zu jedem Greifpunkt
+    SHIFT_STEP_M    = 0.005  # 5 mm Schritte beim Ausweichen aus Sperrzonen
+    MAX_SHIFTS      = 20     # Maximale Ausweich-Versuche pro Seite
+
+    # ── Masken sammeln ────────────────────────────────────────────────────
+    maske        = None   # Schlauch (label 1)
+    hose_holder  = None   # Schlauchhalter (label 5)
+    verboten_masken = []  # Alle verbotenen Masken
+    _best_hose_score   = -1
+    _best_holder_score = -1
+
+    for box, lbl, score, mask in zip(
+            pred["boxes"], pred["labels"],
+            pred["scores"], pred["masks"]):
+
+        lbl_int = int(lbl)
+
+        if lbl_int == 1 and score > 0.5:
+            # Nehme die Detektion mit dem höchsten Score falls mehrere
+            if maske is None or score > _best_hose_score:
+                maske = mask
+                _best_hose_score = score
+
+        if lbl_int == 5 and score > 0.5:
+            if hose_holder is None or score > _best_holder_score:
+                hose_holder = mask
+                _best_holder_score = score
+
+        if lbl_int in VERBOTEN and score > 0.5:
+            verboten_masken.append(mask)
+
+    if maske is None or hose_holder is None:
+        return [], None
+
+    # ── Verbotene 3D-Punkte aufbauen ──────────────────────────────────────
+    # Alle Pixel aus verbotenen Masken als 3D-Punktwolke sammeln
+    verbotene_punkte_3d = []
+    for vmask in verboten_masken:
+        valid_v = vmask & np.isfinite(depth)
+        vy, vx  = np.where(valid_v)
+        if len(vx) > 0:
+            verbotene_punkte_3d.append(xyz[vy, vx, :3])
+
+    if verbotene_punkte_3d:
+        verbotene_punkte_3d = np.vstack(verbotene_punkte_3d)  # (M, 3)
+    else:
+        verbotene_punkte_3d = np.empty((0, 3), dtype=np.float32)
+
+    def ist_verboten(point_3d: np.ndarray) -> bool:
+        """True wenn point_3d innerhalb VERBOTEN_RADIUS eines verbotenen Pixels liegt."""
+        if len(verbotene_punkte_3d) == 0:
+            return False
+        dists = np.linalg.norm(verbotene_punkte_3d - point_3d, axis=1)
+        return bool(dists.min() < VERBOTEN_RADIUS)
+
+    # ── Schlauch-Punktwolke (nur gültige Tiefe) ───────────────────────────
+    valid_mask = maske & np.isfinite(depth)
+    ys, xs = np.where(valid_mask)
+
+    if len(xs) == 0:
+        return [], None
+
+    punkte_3d = xyz[ys, xs, :3]  # (K, 3)
+
+    # ── Verbotene Punkte aus der Schlauch-Wolke herausfiltern ─────────────
+    # Wichtig: PCA soll nicht durch Weld-Seams / Halter verzerrt werden
+    if len(verbotene_punkte_3d) > 0:
+        # Für jeden Schlauchpunkt: minimaler Abstand zu irgendeinem verbotenen Punkt
+        dists_to_verboten = np.linalg.norm(
+            punkte_3d[:, np.newaxis, :] - verbotene_punkte_3d[np.newaxis, :, :],
+            axis=2
+        ).min(axis=1)                          # (K,)
+        clean_mask = dists_to_verboten >= VERBOTEN_RADIUS
+    else:
+        clean_mask = np.ones(len(punkte_3d), dtype=bool)
+
+    punkte_3d_clean = punkte_3d[clean_mask]
+    xs_clean        = xs[clean_mask]
+    ys_clean        = ys[clean_mask]
+
+    if len(punkte_3d_clean) < 3:
+        # Zu wenige saubere Punkte für PCA — Fallback: ungefiltert
+        punkte_3d_clean = punkte_3d
+        xs_clean        = xs
+        ys_clean        = ys
+
+    # ── Halter-Schwerpunkt (3D-Anker) ─────────────────────────────────────
+    valid_holder = hose_holder & np.isfinite(depth)
+    hhy, hhx     = np.where(valid_holder)
+
+    if len(hhx) == 0:
+        return [], None
+
+    holder_centroid_3d = xyz[hhy, hhx, :3].mean(axis=0)  # (3,)
+
+    # ── PCA: Hauptachse des Schlauchs ─────────────────────────────────────
+    hose_centroid_3d = punkte_3d_clean.mean(axis=0)
+    zentriert        = punkte_3d_clean - hose_centroid_3d
+    _, _, Vt         = np.linalg.svd(zentriert, full_matrices=False)
+    hauptachse_3d    = Vt[0]   # Einheitsvektor entlang der Schlauchachse
+
+    # ── Anker: Schlauchpunkt am nächsten zum Halter ───────────────────────
+    dist_holder  = np.linalg.norm(punkte_3d_clean - holder_centroid_3d, axis=1)
+    anchor_idx   = np.argmin(dist_holder)
+    anchor_3d    = punkte_3d_clean[anchor_idx]
+    mittelpunkt_x = int(xs_clean[anchor_idx])
+    mittelpunkt_y = int(ys_clean[anchor_idx])
+
+    # ── Projektionen entlang der Hauptachse ───────────────────────────────
+    projections = (punkte_3d_clean - anchor_3d) @ hauptachse_3d  # (K,)
+
+    # ── Greifpunkte links/rechts des Ankers ───────────────────────────────
+    greifpunkte = []
+
+    # ── Step 1: compute both raw target points via interpolation ──────────────
+    raw_points = {}   # sign → interpolated 3D point
+
+    for sign in [+1, -1]:
+        target_proj = sign * OFFSET_M
+
+        left_mask  = projections <= target_proj
+        right_mask = projections >= target_proj
+        if not np.any(left_mask) or not np.any(right_mask):
+            break   # hose too short on this side
+
+        left_proj_vals  = np.where(left_mask,  projections, -np.inf)
+        right_proj_vals = np.where(right_mask, projections,  np.inf)
+        idx_left  = np.argmax(left_proj_vals)
+        idx_right = np.argmin(right_proj_vals)
+
+        p1, p2       = punkte_3d_clean[idx_left], punkte_3d_clean[idx_right]
+        proj1, proj2 = projections[idx_left],      projections[idx_right]
+        if abs(proj2 - proj1) < 1e-6:
+            break
+
+        t = (target_proj - proj1) / (proj2 - proj1)
+        raw_points[sign] = p1 + t * (p2 - p1)
+
+    if len(raw_points) < 2:
+        return [], None   # could not place both points
+
+    # ── Step 2: shift the pair together until both are outside forbidden zones ─
+    g1_raw = raw_points[+1]
+    g2_raw = raw_points[-1]
+
+    ausgewichen   = False
+    pair_shifted  = np.zeros(3, dtype=np.float32)  # accumulated shift vector
+
+    for attempt in range(MAX_SHIFTS + 1):
+        g1_try = g1_raw + pair_shifted
+        g2_try = g2_raw + pair_shifted
+
+        g1_bad = ist_verboten(g1_try)
+        g2_bad = ist_verboten(g2_try)
+
+        if not g1_bad and not g2_bad:
+            if attempt > 0:
+                ausgewichen = True
+            break
+
+        # Shift toward whichever side has the conflict,
+        # or shift in the +axis direction if both are bad
+        if g1_bad and not g2_bad:
+            shift_dir = -hauptachse_3d   # move pair toward G2 side
+        elif g2_bad and not g1_bad:
+            shift_dir = +hauptachse_3d   # move pair toward G1 side
+        else:
+            shift_dir = +hauptachse_3d   # both bad — pick a direction and walk
+
+        pair_shifted = pair_shifted + shift_dir * SHIFT_STEP_M
+    else:
+        # exhausted all attempts — no valid placement found
+        return [], None
+
+    # ── Step 3: snap both shifted points to nearest real hose pixel ───────────
+    greifpunkte = []
+
+    for point_3d, note in [(g1_raw + pair_shifted, "linker_punkt"),
+                            (g2_raw + pair_shifted, "rechter_punkt")]:
+        dists    = np.linalg.norm(punkte_3d_clean - point_3d, axis=1)
+        best_idx = np.argmin(dists)
+        best_x   = int(xs_clean[best_idx])
+        best_y   = int(ys_clean[best_idx])
+        z_m      = float(depth[best_y, best_x])
+
+        if ausgewichen:
+            shift_cm = np.linalg.norm(pair_shifted) * 100
+            grund = (f"PCA+Interpolation: {note} — "
+                    f"Paar um {shift_cm:.1f} cm verschoben, "
+                    f"Abstand bleibt 14 cm")
+        else:
+            grund = f"PCA+Interpolation: {note}"
+
+        greifpunkte.append({
+            "x": best_x, "y": best_y,
+            "z_m": z_m,
+            "xyz_m": point_3d.tolist(),
+            "label": 1, "name": LABEL_ID_TO_NAME[1],
+            "score": 1.0, "valid": True,
+            "prio":  PRIORITAET.get(1, 99),
+            "grund": grund,
+        })
+
+    greifpunkte.sort(key=lambda g: (g["prio"], -g["score"]))
+    return greifpunkte, [mittelpunkt_x, mittelpunkt_y]
